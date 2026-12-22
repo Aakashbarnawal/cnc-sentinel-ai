@@ -77,8 +77,8 @@ class SimulationManager:
                     m_create = MachineCreate(machine_id=m_id, machine_type=backend_type)
                     register_machine(m_create, db)
                     logger.info(f"Registered virtual machine '{m_id}' ({backend_type}) in database.")
-            except Exception as e:
-                logger.warning(f"Could not auto-register virtual machine '{m_id}': {e}")
+            except Exception:
+                logger.warning("Could not auto-register a managed virtual machine.")
 
     def remove_virtual_machine(self, machine_id: str) -> bool:
         """Remove a virtual machine from simulation."""

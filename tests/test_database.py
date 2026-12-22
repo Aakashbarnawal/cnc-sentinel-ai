@@ -6,6 +6,7 @@ import pytest
 import mongomock
 
 from database.models import format_mongo_doc, get_next_sequence_val
+import database.connection as database_connection
 from backend.services.telemetry_service import (
     register_machine,
     get_machine_by_id,
@@ -133,4 +134,78 @@ def test_maintenance_event_mongodb(test_db):
     retrieved = get_maintenance_by_id(1, test_db)
     assert retrieved is not None
     assert retrieved["status"] == "scheduled"
+
+
+def test_production_rejects_missing_mongodb_uri(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.delenv("MONGODB_ALLOW_MOCK", raising=False)
+    monkeypatch.setattr(database_connection, "get_mongo_uri", lambda: None)
+    database_connection._mongo_client = None
+
+    with pytest.raises(RuntimeError, match="requires MONGODB_URI"):
+        database_connection.get_mongo_client()
+
+
+def test_production_rejects_invalid_mongodb_uri(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.delenv("MONGODB_ALLOW_MOCK", raising=False)
+    database_connection._mongo_client = None
+
+    with pytest.raises(RuntimeError, match="malformed"):
+        database_connection.get_mongo_client(uri="mongodb://[::1")
+
+
+def test_production_rejects_localhost_uri(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.delenv("MONGODB_ALLOW_MOCK", raising=False)
+    database_connection._mongo_client = None
+
+    with pytest.raises(RuntimeError, match="remote MongoDB"):
+        database_connection.get_mongo_client(uri="mongodb://127.0.0.1:27017")
+
+
+def test_explicit_test_mode_uses_mongomock(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.delenv("MONGODB_URI", raising=False)
+    database_connection._mongo_client = None
+
+    client = database_connection.get_mongo_client()
+    assert client.__class__.__module__.startswith("mongomock.")
+
+
+def test_explicit_local_mock_requires_allow_flag(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.delenv("MONGODB_URI", raising=False)
+    monkeypatch.setenv("MONGODB_ALLOW_MOCK", "true")
+    database_connection._mongo_client = None
+
+    client = database_connection.get_mongo_client()
+    assert client.__class__.__module__.startswith("mongomock.")
+
+
+def test_valid_remote_uri_creates_real_pymongo_client(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.delenv("MONGODB_ALLOW_MOCK", raising=False)
+    database_connection._mongo_client = None
+
+    client = database_connection.get_mongo_client(
+        uri="mongodb://db.example.com:27017",
+        timeout_ms=100,
+    )
+    assert client.__class__.__module__.startswith("pymongo.")
+    client.close()
+
+
+def test_unavailable_database_reports_connection_failure(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.delenv("MONGODB_ALLOW_MOCK", raising=False)
+    database_connection._mongo_client = None
+
+    def unavailable_db():
+        raise database_connection.ServerSelectionTimeoutError("server unavailable")
+
+    monkeypatch.setattr(database_connection, "get_mongo_db", unavailable_db)
+    connected, message = database_connection.test_mongo_connection()
+    assert connected is False
+    assert "unavailable" in message
 

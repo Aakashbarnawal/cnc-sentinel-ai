@@ -1,17 +1,18 @@
 """FastAPI Backend Application for Predictive Maintenance System."""
 
 import os
-import sys
+import logging
 from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Depends, HTTPException, status, Query
+from fastapi import FastAPI, Depends, HTTPException, status, Query, Response
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 # Import database connection
-from database.connection import init_db, get_db, test_mongo_connection
-from database.models import format_mongo_doc
+from database.connection import init_db, get_db, get_mongo_db, is_production_mode
 
 # Import Pydantic schemas
 from backend.schemas import (
@@ -30,6 +31,7 @@ from backend.schemas import (
     MaintenanceListResponse,
     HealthResponse,
     ReadyResponse,
+    TestEmailRequest,
     ReportEmailRequest,
     ReportEmailResponse,
 )
@@ -45,6 +47,7 @@ from backend.services.telemetry_service import (
     get_telemetry_by_id,
 )
 from backend.services.prediction_service import (
+    BaselineFailureModel,
     load_production_model,
     predict_machine_failure,
     get_predictions,
@@ -62,9 +65,9 @@ from backend.services.telegram_service import (
 )
 from backend.services.email_service import (
     get_email_status,
-    send_email_message,
-    send_machine_email_alert,
+    send_test_email_notification,
     send_machine_health_report_email,
+    check_smtp_connection,
 )
 from backend.services.diagnostic_service import (
     evaluate_equipment_diagnostics,
@@ -73,24 +76,34 @@ from backend.services.simulation_manager import (
     simulation_manager,
 )
 
+logger = logging.getLogger(__name__)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """FastAPI Lifespan context manager for database initialization and model pre-loading."""
-    # 1. Initialize MongoDB Collections & Indexes
     try:
-        init_db()
-        from database.connection import get_mongo_db
-        db = get_mongo_db()
-        simulation_manager.ensure_virtual_machines_registered(db)
-    except Exception as e:
-        print(f"Warning: Database initialization error: {e}", file=sys.stderr)
+        model, _ = load_production_model()
+        if is_production_mode() and (
+            model is None or isinstance(model, BaselineFailureModel)
+        ):
+            raise RuntimeError("Production model is unavailable.")
+    except Exception:
+        if is_production_mode():
+            logger.error("Production model initialization failed; refusing startup.")
+            raise RuntimeError("Required production model could not be initialized.") from None
+        logger.error("Model initialization failed during non-production startup.")
 
-    # 2. Pre-load Production ML Model into memory
     try:
-        load_production_model()
-    except Exception as e:
-        print(f"Warning: Production ML model loading error: {e}", file=sys.stderr)
+        db = get_mongo_db()
+        db.command("ping")
+        init_db()
+        simulation_manager.ensure_virtual_machines_registered(db)
+    except Exception:
+        if is_production_mode():
+            logger.error("Production database initialization failed; refusing startup.")
+            raise RuntimeError("Required production database could not be initialized.") from None
+        logger.warning("Database initialization failed during non-production startup.")
 
     yield
 
@@ -112,11 +125,13 @@ app = FastAPI(
 
 # Configure CORS Middleware for Local Development & Production Deployment
 cors_origins_env = os.environ.get("CORS_ORIGINS", "")
+frontend_base_url = os.environ.get("FRONTEND_BASE_URL", "").strip().rstrip("/")
 if cors_origins_env.strip():
-    if cors_origins_env.strip() == "*":
-        allowed_origins = ["*"]
-    else:
-        allowed_origins = [orig.strip() for orig in cors_origins_env.split(",") if orig.strip()]
+    allowed_origins = [
+        orig.strip().rstrip("/")
+        for orig in cors_origins_env.split(",")
+        if orig.strip() and orig.strip() != "*"
+    ]
 else:
     allowed_origins = [
         "http://localhost:3000",
@@ -124,6 +139,11 @@ else:
         "http://localhost:5173",
         "http://127.0.0.1:5173",
     ]
+    if frontend_base_url and frontend_base_url != "*":
+        allowed_origins.append(frontend_base_url)
+
+if not allowed_origins:
+    allowed_origins = ["http://localhost:3000", "http://127.0.0.1:3000"]
 
 app.add_middleware(
     CORSMiddleware,
@@ -139,13 +159,16 @@ app.add_middleware(
 # =====================================================================
 
 @app.get("/health", response_model=HealthResponse, tags=["System"])
-def health_check(db: Any = Depends(get_db)):
+def health_check(response: Response, db: Any = Depends(get_db)):
     """Check API and database connectivity status."""
     try:
         db.command("ping")
         db_status = "connected"
     except Exception:
         db_status = "disconnected"
+
+    if db_status != "connected":
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
 
     return HealthResponse(
         status="ok" if db_status == "connected" else "degraded",
@@ -155,7 +178,7 @@ def health_check(db: Any = Depends(get_db)):
 
 
 @app.get("/ready", response_model=ReadyResponse, tags=["System"])
-def readiness_check(db: Any = Depends(get_db)):
+def readiness_check(response: Response, db: Any = Depends(get_db)):
     """Check system readiness including ML model loading and database connection."""
     try:
         db.command("ping")
@@ -168,13 +191,19 @@ def readiness_check(db: Any = Depends(get_db)):
     threshold = 0.33
     try:
         model, metadata = load_production_model()
-        model_loaded = (model is not None)
-        model_name = metadata.get("model_name", "XGBoost")
+        model_loaded = model is not None and not isinstance(model, BaselineFailureModel)
+        model_name = (
+            "BaselineFailureModel"
+            if isinstance(model, BaselineFailureModel)
+            else metadata.get("model_name", "XGBoost")
+        )
         threshold = float(metadata.get("selected_threshold", 0.33))
     except Exception:
-        pass
+        model_loaded = False
 
     is_ready = (db_status == "connected") and model_loaded
+    if not is_ready:
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
 
     return ReadyResponse(
         status="ready" if is_ready else "not_ready",
@@ -379,29 +408,19 @@ def get_notifications_status_endpoint():
 
 
 @app.post("/api/v1/notifications/test-email", tags=["Notifications"])
-def test_email_endpoint(payload: Optional[Dict[str, Any]] = None):
+def test_email_endpoint(payload: TestEmailRequest):
     """Safely send a user-triggered test email notification."""
-    recipient_override = payload.get("recipient_email") if payload else None
-
-    success, message = send_machine_email_alert(
-        machine_id="TEST-CNC-001",
-        equipment_type="CNC",
-        severity="WARNING",
-        scenario="TEST_NOTIFICATION",
-        temp=72.5,
-        vibration=4.25,
-        current=24.0,
-        rpm=11500,
-        failure_probability=0.485,
-        health_index=62.0,
-        suspected_issue="User-Triggered System Delivery Verification Test",
-        recommended_action="Verification test email delivered successfully. System notification pipeline operational.",
-        recipient_override=recipient_override,
-        force=True,
-    )
+    success, message = send_test_email_notification(payload.recipient_email)
     if not success:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=message)
     return {"success": True, "message": message}
+
+
+@app.post("/api/v1/notifications/email/test-connection", tags=["Notifications"])
+def test_smtp_connection_endpoint():
+    """Check SMTP connection and authentication without sending a message."""
+    success, message = check_smtp_connection()
+    return {"success": success, "message": message}
 
 
 @app.post("/api/v1/reports/email", response_model=ReportEmailResponse, tags=["Reports"])
@@ -518,9 +537,27 @@ def evaluate_diagnostics_endpoint(payload: Dict[str, Any]):
     )
 
 
+# =====================================================================
+# STATIC FRONTEND SPA SERVING (Production single-instance deployment)
+# =====================================================================
+frontend_dist = os.path.join(os.path.dirname(os.path.dirname(__file__)), "frontend", "dist")
+if os.path.exists(frontend_dist):
+    assets_dir = os.path.join(frontend_dist, "assets")
+    if os.path.exists(assets_dir):
+        app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def serve_spa(full_path: str):
+        if full_path.startswith(("api/", "health", "ready", "docs", "openapi.json", "redoc")):
+            raise HTTPException(status_code=404, detail="Not Found")
+        file_path = os.path.join(frontend_dist, full_path)
+        if os.path.isfile(file_path):
+            return FileResponse(file_path)
+        return FileResponse(os.path.join(frontend_dist, "index.html"))
+
+
 if __name__ == "__main__":
     import uvicorn
     server_host = os.environ.get("HOST", "0.0.0.0")
     server_port = int(os.environ.get("PORT", "8000"))
     uvicorn.run("backend.main:app", host=server_host, port=server_port, reload=False)
-

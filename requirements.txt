@@ -1,31 +1,26 @@
-# AI-Powered Predictive Maintenance System for CNC Machines and 3D Printers
-# Minimal requirement manifest matching inspected active Conda environment 'study'
+# CNC Sentinel AI - Backend Production Dependencies for Render Web Service
 
-# Core Data Science & Numerical Computing
+# Numerical & Data Science
 numpy==1.26.4
 pandas==2.3.3
-scipy==1.15.3
+scipy>=1.10.0
 
-# Machine Learning & Explainability
+# ML Inference & Explainability
 scikit-learn==1.7.2
 xgboost==3.2.0
 shap==0.49.1
 joblib==1.6.0
 
 # Backend Web API & Data Models
-fastapi==0.141.1
-uvicorn==0.52.4
-pydantic==2.13.3
+fastapi>=0.100.0
+uvicorn>=0.20.0
+pydantic>=2.0.0
+certifi
 
-# Database & ORM
-sqlalchemy==2.0.49
-pymongo==4.18.2
-python-dotenv==1.0.1
+# Explainability plotting dependency (imported by ml/explainability.py)
+matplotlib>=3.8.0
 
-# Dashboard & Data Visualization
-streamlit==1.54.0
-plotly==5.24.1
-
-# HTTP Utilities & Testing
-requests==2.32.5
-pytest==9.1.1
+# Database & Utilities
+sqlalchemy>=2.0.0
+pymongo[srv]>=4.5.0
+python-dotenv>=1.0.0

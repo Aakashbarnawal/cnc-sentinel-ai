@@ -143,6 +143,8 @@ cp .env.example .env
 # Edit .env to add your MONGODB_URI and optional SMTP / Telegram credentials
 ```
 
+For Gmail email alerts and user-triggered test/report emails, configure `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=587`, `SMTP_USE_TLS=true`, `SMTP_USERNAME`, `SMTP_PASSWORD`, and `SMTP_FROM_EMAIL` in the backend `.env`. Use an authorized Gmail app password when the account requires one; never put credentials in frontend settings or commit `.env`. Set `EMAIL_ENABLED=true` to enable automatic alert notifications. User-requested test emails and reports require valid SMTP credentials but do not use `ALERT_RECIPIENT_EMAIL`; each uses the address entered in its form. The Notifications panel's **Test Connection** action verifies SMTP login without sending an email.
+
 ### 2. Backend Startup
 ```bash
 python -m uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload

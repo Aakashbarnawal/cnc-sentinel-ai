@@ -5,7 +5,7 @@ import logging
 from typing import Generator, Optional, Any, Tuple, Dict
 from dotenv import load_dotenv
 import pymongo
-from pymongo.errors import ConnectionFailure, ServerSelectionTimeoutError
+from pymongo.errors import ConfigurationError, ConnectionFailure, ServerSelectionTimeoutError
 
 logger = logging.getLogger(__name__)
 
@@ -29,41 +29,98 @@ _mongo_client: Optional[Any] = None
 _mongo_db: Optional[Any] = None
 
 
+def is_production_mode() -> bool:
+    """Return whether the application is running in a production environment."""
+    app_env = os.environ.get("APP_ENV", os.environ.get("ENVIRONMENT", "")).strip().lower()
+    return app_env in {"production", "prod"} or os.environ.get("RENDER", "").strip() == "true"
+
+
+def is_test_mode() -> bool:
+    """Return whether an isolated test runner explicitly requests test behavior."""
+    app_env = os.environ.get("APP_ENV", os.environ.get("ENVIRONMENT", "")).strip().lower()
+    if app_env in {"production", "prod"}:
+        return False
+    return app_env in {"test", "testing"} or bool(os.environ.get("PYTEST_CURRENT_TEST"))
+
+
+def allow_mock_database() -> bool:
+    """Allow an in-memory database only outside production and only when explicitly configured."""
+    return (
+        not is_production_mode()
+        and os.environ.get("MONGODB_ALLOW_MOCK", "").strip().lower() in {"1", "true", "yes", "on"}
+    )
+
+
+def _validate_remote_mongo_uri(uri: str) -> None:
+    """Validate URI syntax and reject local/loopback hosts in production."""
+    if uri.startswith("mongodb+srv://"):
+        scheme = "mongodb+srv"
+    elif uri.startswith("mongodb://"):
+        scheme = "mongodb"
+    else:
+        raise RuntimeError("Invalid MONGODB_URI: expected mongodb:// or mongodb+srv://.")
+
+    if is_production_mode():
+        authority = uri.split("://", 1)[1].split("/", 1)[0]
+        authority = authority.rsplit("@", 1)[-1]
+        local_hosts = {"localhost", "127.0.0.1", "::1"}
+        hosts = []
+        for host_port in authority.split(","):
+            host = host_port.strip().split(":", 1)[0].strip("[]")
+            hosts.append(host.lower())
+        if any(host in local_hosts for host in hosts):
+            raise RuntimeError("Production MONGODB_URI must point to a remote MongoDB server.")
+
+
 def get_mongo_client(uri: Optional[str] = None, timeout_ms: int = 5000) -> Any:
-    """Retrieve or initialize PyMongo MongoClient for MongoDB Atlas or local test fallback.
+    """Retrieve or initialize a real PyMongo client, with mock support only in explicit test mode.
     
     Args:
         uri: Optional MongoDB connection string.
         timeout_ms: Server selection timeout in milliseconds.
     """
     global _mongo_client
-    target_uri = uri or get_mongo_uri()
+    if uri is not None:
+        target_uri = uri.strip()
+    elif is_test_mode():
+        target_uri = ""
+    else:
+        target_uri = (get_mongo_uri() or "").strip()
 
-    if target_uri and target_uri.strip():
-        # Secure connection to MongoDB Atlas / Remote URI
-        client_kwargs: Dict[str, Any] = {"serverSelectionTimeoutMS": timeout_ms}
-        try:
-            import certifi
-            client_kwargs["tlsCAFile"] = certifi.where()
-        except ImportError:
-            pass
-
-        try:
-            _mongo_client = pymongo.MongoClient(target_uri.strip(), **client_kwargs)
-        except Exception as err:
-            logger.warning(f"Could not connect to configured MONGODB_URI ({err}). Falling back to mock database.")
+    if not target_uri:
+        if is_test_mode():
             try:
                 import mongomock
-                _mongo_client = mongomock.MongoClient()
-            except ImportError:
-                _mongo_client = pymongo.MongoClient("mongodb://localhost:27017", serverSelectionTimeoutMS=timeout_ms)
-    else:
-        # Fallback to mongomock for offline development and automated unit testing
-        try:
-            import mongomock
+            except ImportError as exc:
+                raise RuntimeError("Test mode requires mongomock or an explicit database override.") from exc
             _mongo_client = mongomock.MongoClient()
-        except ImportError:
-            _mongo_client = pymongo.MongoClient("mongodb://localhost:27017", serverSelectionTimeoutMS=timeout_ms)
+            return _mongo_client
+        if allow_mock_database():
+            try:
+                import mongomock
+            except ImportError as exc:
+                raise RuntimeError("MONGODB_ALLOW_MOCK is enabled but mongomock is unavailable.") from exc
+            _mongo_client = mongomock.MongoClient()
+            return _mongo_client
+        if is_production_mode():
+            raise RuntimeError("Production startup requires MONGODB_URI.")
+        raise RuntimeError("MONGODB_URI is required outside explicit test or mock mode.")
+
+    _validate_remote_mongo_uri(target_uri)
+
+    client_kwargs: Dict[str, Any] = {"serverSelectionTimeoutMS": timeout_ms}
+    try:
+        import certifi
+        client_kwargs["tlsCAFile"] = certifi.where()
+    except ImportError:
+        logger.warning("certifi is unavailable; MongoDB TLS verification will use the system CA store.")
+
+    try:
+        _mongo_client = pymongo.MongoClient(target_uri, **client_kwargs)
+    except (ConfigurationError, ValueError) as exc:
+        raise RuntimeError("Invalid MONGODB_URI: the URI is malformed.") from exc
+    except Exception as exc:
+        raise RuntimeError("Could not create the MongoDB PyMongo client.") from exc
 
     return _mongo_client
 
@@ -86,20 +143,12 @@ def test_mongo_connection() -> Tuple[bool, str]:
     """
     try:
         db = get_mongo_db()
-        # Execute ping command to verify Atlas connection
         db.command("ping")
-        uri_str = get_mongo_uri()
-        if uri_str and uri_str.strip():
-            # Sanitize URI for safe display (hide credentials)
-            host_part = uri_str.split("@")[-1] if "@" in uri_str else "configured_cluster"
-            # Remove query params or trailing slash for clean host display
-            cluster_host = host_part.split("/")[0] if "/" in host_part else host_part
-            msg = f"Connected successfully to MongoDB Atlas cluster ({cluster_host})"
-        else:
-            msg = "Connected successfully to Mock/Local MongoDB database"
-        return True, msg
-    except (ConnectionFailure, ServerSelectionTimeoutError, Exception) as e:
-        return False, f"MongoDB connection failure: {str(e)}"
+        return True, "Connected successfully to the configured MongoDB database."
+    except (ConnectionFailure, ServerSelectionTimeoutError, RuntimeError) as exc:
+        if isinstance(exc, RuntimeError):
+            return False, str(exc)
+        return False, "MongoDB connection failure: the configured server is unavailable."
 
 
 

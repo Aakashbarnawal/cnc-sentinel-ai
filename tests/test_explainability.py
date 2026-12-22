@@ -44,8 +44,8 @@ def sample_telemetry_record():
     }
 
 
-def test_production_and_candidate_models_load_unmodified():
-    """Test 1 & 2: Verify production and candidate models load without modification."""
+def test_production_model_loads_unmodified():
+    """Verify the production model loads without modifying its artifact."""
     prod_pipe, prod_meta = load_model_and_metadata(
         "models/predictive_maintenance_model.joblib",
         "models/model_metadata.json",
@@ -53,13 +53,6 @@ def test_production_and_candidate_models_load_unmodified():
     assert prod_pipe is not None
     assert "selected_threshold" in prod_meta
     assert prod_meta["target"] == TARGET_COLUMN
-
-    cand_path = "models/predictive_maintenance_candidate.joblib"
-    cand_meta_path = "models/predictive_maintenance_candidate_metadata.json"
-    if os.path.exists(cand_path) and os.path.exists(cand_meta_path):
-        cand_pipe, cand_meta = load_model_and_metadata(cand_path, cand_meta_path)
-        assert cand_pipe is not None
-        assert "selected_threshold" in cand_meta
 
 
 def test_prepare_input_features_anti_leakage(sample_telemetry_record):

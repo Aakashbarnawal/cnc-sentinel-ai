@@ -2,15 +2,23 @@
 
 import os
 import time
+import html
+import logging
+import re
 import smtplib
+import socket
+import ssl
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from datetime import datetime, timezone
 from typing import Dict, Any, Tuple, Optional
 
+logger = logging.getLogger(__name__)
+
 # In-memory email alert cooldown tracker: {machine_id: last_sent_timestamp}
 _last_email_sent: Dict[str, float] = {}
 _last_email_severity: Dict[str, str] = {}
+_smtp_connection_test: Optional[Tuple[str, str]] = None
 
 
 def is_email_enabled() -> bool:
@@ -25,7 +33,7 @@ def get_smtp_config() -> Tuple[str, int, str, str, str, str, bool, int]:
     try:
         port = int(os.getenv("SMTP_PORT", "587"))
     except ValueError:
-        port = 587
+        port = 0
 
     username = os.getenv("SMTP_USERNAME", "").strip()
     password = os.getenv("SMTP_PASSWORD", "").strip()
@@ -45,13 +53,91 @@ def get_smtp_config() -> Tuple[str, int, str, str, str, str, bool, int]:
 
 def is_smtp_configured() -> bool:
     """Check if required SMTP credentials are present in the environment."""
-    host, _, username, password, _, _, _, _ = get_smtp_config()
-    return bool(host and username and password)
+    host, port, username, password, from_email, _, _, _ = get_smtp_config()
+    tls_setting = os.getenv("SMTP_USE_TLS", "true").strip().lower()
+    return bool(
+        host
+        and 1 <= port <= 65535
+        and username
+        and password
+        and _is_valid_email(from_email)
+        and tls_setting in ("true", "1", "yes", "on", "false", "0", "no", "off")
+    )
+
+
+def _is_valid_email(address: str) -> bool:
+    """Perform conservative syntax validation without adding a runtime dependency."""
+    return bool(re.fullmatch(r"[^@\s]+@[^@\s.]+(?:\.[^@\s.]+)+", address))
+
+
+def _smtp_error_message(error: Exception) -> str:
+    if isinstance(error, smtplib.SMTPRecipientsRefused):
+        return "SMTP server refused the recipient. Verify the recipient address and sender permissions."
+    if isinstance(error, smtplib.SMTPAuthenticationError):
+        return "SMTP authentication failed. Check SMTP_USERNAME and SMTP_PASSWORD (use a Gmail app password if required)."
+    if isinstance(error, (socket.timeout, TimeoutError)):
+        return "SMTP connection timed out. Check the host, port, and network access."
+    if isinstance(error, smtplib.SMTPConnectError):
+        return "Could not connect to the configured SMTP server."
+    if isinstance(error, (smtplib.SMTPException, OSError)):
+        return "SMTP connection or protocol failed. Check the server, port, and TLS settings."
+    return "SMTP connection failed due to an unexpected error."
+
+
+def _open_authenticated_smtp():
+    host, port, username, password, _, _, use_tls, _ = get_smtp_config()
+    server = None
+    try:
+        if port == 465:
+            server = smtplib.SMTP_SSL(
+                host,
+                port,
+                timeout=10.0,
+                context=ssl.create_default_context(),
+            )
+        else:
+            server = smtplib.SMTP(host, port, timeout=10.0)
+            if use_tls:
+                server.ehlo()
+                server.starttls(context=ssl.create_default_context())
+                server.ehlo()
+        server.login(username, password)
+        return server
+    except (smtplib.SMTPException, OSError, TimeoutError):
+        if server is not None:
+            server.close()
+        raise
+
+
+def check_smtp_connection() -> Tuple[bool, str]:
+    """Verify SMTP connectivity and authentication without sending an email."""
+    global _smtp_connection_test
+    if not is_smtp_configured():
+        _smtp_connection_test = (
+            "not_configured",
+            "SMTP is not configured. Set a valid host, port, sender, username, and password.",
+        )
+        return False, _smtp_connection_test[1]
+
+    server = None
+    try:
+        server = _open_authenticated_smtp()
+        _smtp_connection_test = ("connected", "SMTP connection and authentication verified. No email was sent.")
+        success = True
+    except (smtplib.SMTPException, OSError, TimeoutError) as error:
+        message = _smtp_error_message(error)
+        logger.warning("SMTP connection test failed: %s", message)
+        _smtp_connection_test = ("failed", message)
+        success = False
+    finally:
+        if server is not None:
+            server.close()
+    return success, _smtp_connection_test[1]
 
 
 def get_email_status() -> Dict[str, Any]:
     """Return safe public Email integration status without exposing credentials."""
-    host, port, username, password, from_email, recipient, use_tls, cooldown = get_smtp_config()
+    host, port, _, _, _, recipient, use_tls, cooldown = get_smtp_config()
     enabled = is_email_enabled()
     configured = is_smtp_configured()
 
@@ -65,12 +151,23 @@ def get_email_status() -> Dict[str, Any]:
     elif recipient:
         redacted_recipient = "***@***"
 
-    if enabled and configured:
-        status_label = "Operational"
-    elif configured and not enabled:
-        status_label = "Configured (Disabled)"
-    else:
+    connection_status = "not_tested"
+    connection_message = "SMTP connection has not been tested."
+    if _smtp_connection_test is not None and configured and _smtp_connection_test[0] != "not_configured":
+        connection_status, connection_message = _smtp_connection_test
+
+    if not configured:
+        connection_status = "not_configured"
+        connection_message = "SMTP is not configured."
         status_label = "Not Configured"
+    elif not enabled:
+        status_label = "Email Sending Disabled"
+    elif connection_status == "connected":
+        status_label = "SMTP Connection Verified"
+    elif connection_status == "failed":
+        status_label = "SMTP Connection Failed"
+    else:
+        status_label = "Configured (Not Tested)"
 
     return {
         "enabled": enabled,
@@ -80,6 +177,8 @@ def get_email_status() -> Dict[str, Any]:
         "recipient_redacted": redacted_recipient,
         "use_tls": use_tls,
         "cooldown_sec": cooldown,
+        "connection_status": connection_status,
+        "connection_message": connection_message,
         "status_label": status_label,
     }
 
@@ -103,7 +202,7 @@ def send_email_message(
     Returns:
         Tuple[success: bool, status_message: str]
     """
-    host, port, username, password, from_email, default_recipient, use_tls, _ = get_smtp_config()
+    _, _, username, _, from_email, default_recipient, _, _ = get_smtp_config()
     target_recipient = (recipient_override or default_recipient).strip()
 
     if not is_smtp_configured():
@@ -112,7 +211,7 @@ def send_email_message(
     if not force and not is_email_enabled():
         return False, "Email notifications disabled in configuration."
 
-    if not target_recipient or "@" not in target_recipient:
+    if not _is_valid_email(target_recipient):
         return False, "Valid alert recipient email address is required."
 
     msg = MIMEMultipart("alternative")
@@ -125,24 +224,46 @@ def send_email_message(
     msg.attach(part1)
     msg.attach(part2)
 
+    server = None
     try:
-        if port == 465 and not use_tls:
-            server = smtplib.SMTP_SSL(host, port, timeout=10.0)
-        else:
-            server = smtplib.SMTP(host, port, timeout=10.0)
-            if use_tls:
-                server.starttls()
+        server = _open_authenticated_smtp()
+        refused = server.send_message(msg)
+        if refused:
+            return False, "SMTP server refused the recipient. Verify the recipient address and sender permissions."
+        return True, f"SMTP server accepted the message for {target_recipient}. Inbox delivery is not confirmed."
+    except (smtplib.SMTPException, OSError, TimeoutError) as error:
+        message = _smtp_error_message(error)
+        logger.warning("Email send failed: %s", message)
+        return False, message
+    finally:
+        if server is not None:
+            server.close()
 
-        server.login(username, password)
-        server.send_message(msg)
-        server.quit()
-        return True, f"Email notification successfully delivered to {target_recipient}."
-    except smtplib.SMTPAuthenticationError:
-        return False, "SMTP Authentication failed. Check SMTP_USERNAME and SMTP_PASSWORD (or App Password)."
-    except smtplib.SMTPConnectError:
-        return False, f"SMTP Connection failed to {host}:{port}."
-    except Exception as e:
-        return False, f"SMTP delivery error: {str(e)}"
+
+def send_test_email_notification(recipient_email: str) -> Tuple[bool, str]:
+    """Send a clearly identified test email without claiming to contain live telemetry."""
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    text_content = (
+        "CNC SENTINEL AI — TEST EMAIL\n"
+        "This is a user-requested test of SMTP email sending.\n"
+        f"Generated: {timestamp}\n"
+        "No machine telemetry or health assessment is included."
+    )
+    html_content = (
+        "<!doctype html><html><body>"
+        "<h1>CNC Sentinel AI — Test Email</h1>"
+        "<p>This is a user-requested test of SMTP email sending.</p>"
+        f"<p>Generated: {html.escape(timestamp)}</p>"
+        "<p>No machine telemetry or health assessment is included.</p>"
+        "</body></html>"
+    )
+    return send_email_message(
+        subject="[CNC SENTINEL AI] Test Email",
+        html_content=html_content,
+        text_content=text_content,
+        recipient_override=recipient_email,
+        force=True,
+    )
 
 
 def send_machine_email_alert(
@@ -169,7 +290,6 @@ def send_machine_email_alert(
     """
     if not is_smtp_configured():
         return False, "Email notifications unavailable — SMTP not configured."
-
     if not force and not is_email_enabled():
         return False, "Email notifications disabled in configuration."
 
@@ -315,19 +435,23 @@ def send_machine_health_report_email(
     """
     if not is_smtp_configured():
         return False, "Email notifications unavailable — SMTP not configured."
+    if not _is_valid_email(recipient_email):
+        return False, "Valid recipient email address is required."
 
     # 1. Validate registered machine
     machine_doc = db["machines"].find_one({"machine_id": machine_id})
     if not machine_doc:
         return False, f"Machine '{machine_id}' is not registered in the system."
 
-    machine_type = machine_doc.get("machine_type", "CNC")
+    machine_type = machine_doc.get("machine_type") or "Not available"
 
-    # 2. Retrieve latest telemetry
-    latest_telemetry = db["telemetry"].find_one(
-        {"machine_id": machine_id},
-        sort=[("timestamp", -1), ("id", -1)],
+    # Include a bounded, recent history so reports remain useful without unbounded queries.
+    telemetry_history = list(
+        db["telemetry"].find({"machine_id": machine_id})
+        .sort([("timestamp", -1), ("id", -1)])
+        .limit(5)
     )
+    latest_telemetry = telemetry_history[0] if telemetry_history else None
 
     # 3. Retrieve latest prediction
     latest_pred = db["prediction_records"].find_one(
@@ -335,67 +459,134 @@ def send_machine_health_report_email(
         sort=[("created_at", -1), ("id", -1)],
     )
 
-    # 4. Retrieve latest maintenance event
-    latest_maint = db["maintenance_events"].find_one(
-        {"machine_id": machine_id},
-        sort=[("event_timestamp", -1), ("id", -1)],
+    maintenance_history = list(
+        db["maintenance_events"].find({"machine_id": machine_id})
+        .sort([("event_timestamp", -1), ("id", -1)])
+        .limit(5)
     )
+    latest_maint = maintenance_history[0] if maintenance_history else None
 
     now_utc = datetime.now(timezone.utc)
     report_timestamp_str = now_utc.strftime("%Y-%m-%d %H:%M:%S UTC")
 
     # Format telemetry fields
-    if latest_telemetry:
-        temp_val = f"{latest_telemetry.get('temp', 0.0):.1f} °C" if latest_telemetry.get("temp") is not None else "Not available"
-        vib_val = f"{latest_telemetry.get('vibration', 0.0):.2f} mm/s" if latest_telemetry.get("vibration") is not None else "Not available"
-        curr_val = f"{latest_telemetry.get('current', 0.0):.1f} A" if latest_telemetry.get("current") is not None else "Not available"
-        rpm_val = f"{latest_telemetry.get('rpm', 0)} RPM" if latest_telemetry.get("rpm") is not None else "Not available"
-        wear_val = f"{latest_telemetry.get('tool_wear', 0.0):.1f} min" if latest_telemetry.get("tool_wear") is not None else "Not available"
-        workload_val = f"{latest_telemetry.get('workload', 0.0):.1f}%" if latest_telemetry.get("workload") is not None else "Not available"
-        health_val = f"{latest_telemetry.get('health_index', 0.0):.1f}%" if latest_telemetry.get("health_index") is not None else "Not available"
-        scenario_val = str(latest_telemetry.get("scenario", "normal")).upper()
-        t_time = latest_telemetry.get("timestamp")
-        telemetry_time_str = t_time.strftime("%Y-%m-%d %H:%M:%S UTC") if isinstance(t_time, datetime) else str(t_time or "Not available")
-    else:
-        temp_val = vib_val = curr_val = rpm_val = wear_val = workload_val = health_val = "Not available"
-        scenario_val = "Not available"
-        telemetry_time_str = "Not available"
+    def format_measurement(key: str, precision: int, unit: str = "") -> str:
+        value = latest_telemetry.get(key) if latest_telemetry else None
+        if not isinstance(value, (int, float)):
+            return "Not available"
+        return f"{value:.{precision}f}{unit}"
+
+    temp_val = format_measurement("temp", 1, " °C")
+    vib_val = format_measurement("vibration", 2, " mm/s")
+    curr_val = format_measurement("current", 1, " A")
+    rpm_val = format_measurement("rpm", 0, " RPM")
+    wear_val = format_measurement("tool_wear", 1, " min")
+    workload_val = format_measurement("workload", 1, "%")
+    health_val = format_measurement("health_index", 1, "%")
+    scenario_val = (
+        str(latest_telemetry["scenario"]).upper()
+        if latest_telemetry and latest_telemetry.get("scenario") is not None
+        else "Not available"
+    )
+    telemetry_timestamp = latest_telemetry.get("timestamp") if latest_telemetry else None
+    telemetry_time_str = (
+        telemetry_timestamp.strftime("%Y-%m-%d %H:%M:%S UTC")
+        if isinstance(telemetry_timestamp, datetime)
+        else str(telemetry_timestamp or "Not available")
+    )
 
     # Format prediction fields
     if latest_pred:
         prob_num = latest_pred.get("failure_probability")
-        prob_str = f"{prob_num * 100:.2f}%" if prob_num is not None else "Not available"
-        thresh_val = str(latest_pred.get("classification_threshold", 0.33))
-        pred_class_val = str(latest_pred.get("predicted_class", 0))
-        pred_label_val = str(latest_pred.get("predicted_label", "Normal Operation"))
-        model_name_val = str(latest_pred.get("model_name", "XGBoost"))
+        prob_str = f"{prob_num * 100:.2f}%" if isinstance(prob_num, (int, float)) else "Not available"
+        threshold = latest_pred.get("classification_threshold")
+        thresh_val = str(threshold if threshold is not None else "Not available")
+        pred_class_val = str(latest_pred.get("predicted_class") if latest_pred.get("predicted_class") is not None else "Not available")
+        pred_label_val = str(latest_pred.get("predicted_label") or "Not available")
+        model_name_val = str(latest_pred.get("model_name") or "Not available")
     else:
         prob_str = "Not available"
-        thresh_val = "0.33"
+        thresh_val = "Not available"
         pred_class_val = "Not available"
         pred_label_val = "Not available"
-        model_name_val = "XGBoost"
+        model_name_val = "Not available"
 
     # Format maintenance fields
     if latest_maint:
-        maint_status_val = str(latest_maint.get("status", "completed")).upper()
-        maint_type_val = str(latest_maint.get("event_type", "maintenance")).title()
-        maint_desc_val = str(latest_maint.get("description", "Routine inspection logged"))
+        maint_status_val = str(latest_maint.get("status") or "Not available").upper()
+        maint_type_val = str(latest_maint.get("event_type") or "Not available").title()
+        maint_desc_val = str(latest_maint.get("description") or "Not available")
         m_time = latest_maint.get("event_timestamp")
         maint_time_str = m_time.strftime("%Y-%m-%d %H:%M:%S UTC") if isinstance(m_time, datetime) else str(m_time or "Not available")
     else:
-        maint_status_val = "NORMAL (No Pending Events)"
+        maint_status_val = "Not available"
         maint_type_val = "Not available"
-        maint_desc_val = "No maintenance logs recorded for this machine."
+        maint_desc_val = "No maintenance history is available."
         maint_time_str = "Not available"
 
     # Determine overall status badge
-    is_high_risk = bool(latest_pred and latest_pred.get("predicted_class") == 1)
-    status_color = "#ef4444" if is_high_risk else "#10b981"
-    overall_status_label = "HIGH RISK — ACTION REQUIRED" if is_high_risk else "OPERATIONAL — HEALTHY"
+    if latest_pred and latest_pred.get("predicted_class") == 1:
+        status_color = "#ef4444"
+        overall_status_label = "HIGH RISK — ACTION REQUIRED"
+    elif latest_pred and latest_pred.get("predicted_class") == 0:
+        status_color = "#10b981"
+        overall_status_label = "NORMAL OPERATION"
+    else:
+        status_color = "#94a3b8"
+        overall_status_label = "Not available — no prediction record"
 
     frontend_url = os.getenv("FRONTEND_BASE_URL", "http://localhost:3000")
     subject = f"CNC Sentinel AI — Machine Health Report — {machine_id}"
+    escaped = lambda value: html.escape(str(value))
+
+    telemetry_history_rows = "".join(
+        "<tr>"
+        f"<td>{escaped(record.get('timestamp') or 'Not available')}</td>"
+        f"<td>{escaped(record.get('temp') if record.get('temp') is not None else 'Not available')}</td>"
+        f"<td>{escaped(record.get('vibration') if record.get('vibration') is not None else 'Not available')}</td>"
+        f"<td>{escaped(record.get('current') if record.get('current') is not None else 'Not available')}</td>"
+        f"<td>{escaped(record.get('rpm') if record.get('rpm') is not None else 'Not available')}</td>"
+        "</tr>"
+        for record in telemetry_history
+    ) or '<tr><td colspan="5">Not available</td></tr>'
+    maintenance_history_rows = "".join(
+        "<tr>"
+        f"<td>{escaped(record.get('event_timestamp') or 'Not available')}</td>"
+        f"<td>{escaped(record.get('event_type') or 'Not available')}</td>"
+        f"<td>{escaped(record.get('status') or 'Not available')}</td>"
+        f"<td>{escaped(record.get('description') or 'Not available')}</td>"
+        "</tr>"
+        for record in maintenance_history
+    ) or '<tr><td colspan="4">Not available</td></tr>'
+    telemetry_history_text = "\n".join(
+        f"   {record.get('timestamp') or 'Not available'} | "
+        f"Temperature: {record.get('temp') if record.get('temp') is not None else 'Not available'} | "
+        f"Vibration: {record.get('vibration') if record.get('vibration') is not None else 'Not available'} | "
+        f"Current: {record.get('current') if record.get('current') is not None else 'Not available'} | "
+        f"RPM: {record.get('rpm') if record.get('rpm') is not None else 'Not available'}"
+        for record in telemetry_history
+    ) or "   Not available"
+    maintenance_history_text = "\n".join(
+        f"   {record.get('event_timestamp') or 'Not available'} | "
+        f"{record.get('event_type') or 'Not available'} | "
+        f"{record.get('status') or 'Not available'} | "
+        f"{record.get('description') or 'Not available'}"
+        for record in maintenance_history
+    ) or "   Not available"
+
+    machine_id_html = escaped(machine_id)
+    machine_type_html = escaped(machine_type)
+    overall_status_html = escaped(overall_status_label)
+    temp_html, vib_html, current_html = map(escaped, (temp_val, vib_val, curr_val))
+    rpm_html, wear_html, workload_html = map(escaped, (rpm_val, wear_val, workload_val))
+    health_html, scenario_html = map(escaped, (health_val, scenario_val))
+    telemetry_time_html = escaped(telemetry_time_str)
+    prob_html, threshold_html = map(escaped, (prob_str, thresh_val))
+    pred_class_html, pred_label_html = map(escaped, (pred_class_val, pred_label_val))
+    model_name_html = escaped(model_name_val)
+    maint_status_html, maint_type_html = map(escaped, (maint_status_val, maint_type_val))
+    maint_desc_html, maint_time_html = map(escaped, (maint_desc_val, maint_time_str))
+    generated_html, frontend_url_html = map(escaped, (report_timestamp_str, frontend_url))
 
     html_content = f"""<!DOCTYPE html>
 <html>
@@ -432,72 +623,79 @@ def send_machine_health_report_email(
     </div>
 
     <div class="status-banner">
-      <div class="status-title">Equipment Health Status: {overall_status_label}</div>
-      <div class="status-sub">Target Equipment: <b>{machine_id}</b> ({machine_type})</div>
+      <div class="status-title">Equipment Health Status: {overall_status_html}</div>
+      <div class="status-sub">Target Equipment: <b>{machine_id_html}</b> ({machine_type_html})</div>
     </div>
 
     <div class="section">
       <div class="section-title">1. Equipment Overview</div>
       <table class="table">
         <tr><th>Attribute</th><th>Specification</th></tr>
-        <tr><td>Machine Identifier</td><td><b>{machine_id}</b></td></tr>
-        <tr><td>Equipment Classification</td><td>{machine_type}</td></tr>
-        <tr><td>Current Operating Status</td><td>{overall_status_label}</td></tr>
-        <tr><td>Health Index</td><td><b>{health_val}</b></td></tr>
+        <tr><td>Machine Identifier</td><td><b>{machine_id_html}</b></td></tr>
+        <tr><td>Equipment Classification</td><td>{machine_type_html}</td></tr>
+        <tr><td>Current Operating Status</td><td>{overall_status_html}</td></tr>
+        <tr><td>Health Index</td><td><b>{health_html}</b></td></tr>
       </table>
 
       <div class="section-title">2. Latest Operating Telemetry</div>
       <table class="table">
         <tr><th>Telemetry Metric</th><th>Observed Value</th><th>Nominal Bound</th></tr>
-        <tr><td>Spindle / Tool Temperature</td><td><b>{temp_val}</b></td><td>&lt; 75.0 °C</td></tr>
-        <tr><td>Vibration Velocity (RMS)</td><td><b>{vib_val}</b></td><td>&lt; 4.50 mm/s</td></tr>
-        <tr><td>Motor Current Draw</td><td><b>{curr_val}</b></td><td>&lt; 25.0 A</td></tr>
-        <tr><td>Rotational Speed</td><td><b>{rpm_val}</b></td><td>Operating Range</td></tr>
-        <tr><td>Tool Wear Duration</td><td><b>{wear_val}</b></td><td>Max 240 min</td></tr>
-        <tr><td>Motor Workload</td><td>{workload_val}</td><td>Optimal &lt; 90%</td></tr>
-        <tr><td>Operational Scenario</td><td>{scenario_val}</td><td>Normal / Warning / Critical</td></tr>
-        <tr><td>Telemetry Recorded At</td><td>{telemetry_time_str}</td><td>System Time</td></tr>
+        <tr><td>Spindle / Tool Temperature</td><td><b>{temp_html}</b></td><td>&lt; 75.0 °C</td></tr>
+        <tr><td>Vibration Velocity (RMS)</td><td><b>{vib_html}</b></td><td>&lt; 4.50 mm/s</td></tr>
+        <tr><td>Motor Current Draw</td><td><b>{current_html}</b></td><td>&lt; 25.0 A</td></tr>
+        <tr><td>Rotational Speed</td><td><b>{rpm_html}</b></td><td>Operating Range</td></tr>
+        <tr><td>Tool Wear Duration</td><td><b>{wear_html}</b></td><td>Max 240 min</td></tr>
+        <tr><td>Motor Workload</td><td>{workload_html}</td><td>Optimal &lt; 90%</td></tr>
+        <tr><td>Operational Scenario</td><td>{scenario_html}</td><td>Not available unless recorded</td></tr>
+        <tr><td>Telemetry Recorded At</td><td>{telemetry_time_html}</td><td>System Time</td></tr>
       </table>
 
-      <div class="section-title">3. Latest AI Predictive Inference</div>
+      <div class="section-title">3. Recent Telemetry History</div>
+      <table class="table">
+        <tr><th>Recorded At</th><th>Temperature °C</th><th>Vibration mm/s</th><th>Current A</th><th>RPM</th></tr>
+        {telemetry_history_rows}
+      </table>
+
+      <div class="section-title">4. Latest AI Predictive Inference</div>
       <table class="table">
         <tr><th>Inference Parameter</th><th>Value</th><th>Context</th></tr>
-        <tr><td>Failure Probability</td><td><b>{prob_str}</b></td><td>Risk Estimate</td></tr>
-        <tr><td>Classification Threshold</td><td><b>{thresh_val}</b></td><td>Calibrated Safety Limit</td></tr>
-        <tr><td>Predicted Operational State</td><td><b>{pred_label_val}</b></td><td>Class {pred_class_val}</td></tr>
-        <tr><td>Active ML Model</td><td>{model_name_val}</td><td>Gradient Boosted Pipeline</td></tr>
+        <tr><td>Failure Probability</td><td><b>{prob_html}</b></td><td>Risk Estimate</td></tr>
+        <tr><td>Classification Threshold</td><td><b>{threshold_html}</b></td><td>Stored with prediction</td></tr>
+        <tr><td>Predicted Operational State</td><td><b>{pred_label_html}</b></td><td>Class {pred_class_html}</td></tr>
+        <tr><td>Active ML Model</td><td>{model_name_html}</td><td>Stored with prediction</td></tr>
       </table>
 
-      <div class="section-title">4. Maintenance History & Protocols</div>
+      <div class="section-title">5. Maintenance History & Protocols</div>
       <table class="table">
         <tr><th>Protocol Parameter</th><th>Details</th></tr>
-        <tr><td>Maintenance Status</td><td><b>{maint_status_val}</b></td></tr>
-        <tr><td>Recent Event Type</td><td>{maint_type_val}</td></tr>
-        <tr><td>Logged Description</td><td>{maint_desc_val}</td></tr>
-        <tr><td>Event Timestamp</td><td>{maint_time_str}</td></tr>
+        <tr><td>Maintenance Status</td><td><b>{maint_status_html}</b></td></tr>
+        <tr><td>Recent Event Type</td><td>{maint_type_html}</td></tr>
+        <tr><td>Logged Description</td><td>{maint_desc_html}</td></tr>
+        <tr><td>Event Timestamp</td><td>{maint_time_html}</td></tr>
       </table>
 
-      <div class="section-title">5. Diagnostic & Explainability Context</div>
+      <div class="section-title">6. Recent Maintenance Events</div>
+      <table class="table">
+        <tr><th>Event Time</th><th>Type</th><th>Status</th><th>Description</th></tr>
+        {maintenance_history_rows}
+      </table>
+
+      <div class="section-title">7. Diagnostic & Explainability Context</div>
       <div style="font-size: 13px; color: #cbd5e1; background-color: #0f172a; padding: 12px; border-radius: 6px; border: 1px solid #334155;">
-        <b>Feature Attribution Note:</b> Model predictions are driven by torque load, rotational speed, tool wear duration, and process thermal differential. Local SHAP contribution values are computed dynamically during live diagnostic sessions.
+        Local SHAP values: Not available. No saved local explanation is associated with the latest prediction.
       </div>
 
-      <div class="section-title">6. System Infrastructure Status</div>
-      <table class="table">
-        <tr><th>Subsystem</th><th>Status</th></tr>
-        <tr><td>FastAPI Backend Server</td><td>Connected &amp; Operational</td></tr>
-        <tr><td>Database Storage Engine</td><td>Connected (MongoDB Atlas)</td></tr>
-        <tr><td>Inference Engine</td><td>Loaded (XGBoost Classifier, Threshold {thresh_val})</td></tr>
-      </table>
+      <div class="section-title">8. Report Scope</div>
+      <p>This report includes records available at generation time. It does not verify live database, backend, or inference-engine connectivity.</p>
 
       <div style="text-align: center;">
-        <a href="{frontend_url}" class="btn">Open CNC Sentinel AI Dashboard</a>
+        <a href="{frontend_url_html}" class="btn">Open CNC Sentinel AI Dashboard</a>
       </div>
     </div>
 
     <div class="footer">
-      Report Generated: {report_timestamp_str}<br>
-      Notice: This report was generated by CNC Sentinel AI. Telemetry data is generated by software digital-twin simulation.
+      Report Generated: {generated_html}<br>
+      Notice: This report includes records available at generation time; data origin is not asserted.
     </div>
   </div>
 </body>
@@ -522,25 +720,28 @@ def send_machine_health_report_email(
         f"   Workload        : {workload_val}\n"
         f"   Scenario        : {scenario_val}\n"
         f"   Timestamp       : {telemetry_time_str}\n\n"
-        f"3. LATEST AI PREDICTION\n"
+        f"3. RECENT TELEMETRY (up to 5 records)\n"
+        f"{telemetry_history_text}\n\n"
+        f"4. LATEST AI PREDICTION\n"
         f"   Failure Prob    : {prob_str}\n"
         f"   Decision Limit  : {thresh_val}\n"
         f"   Predicted State : {pred_label_val}\n"
         f"   Model Name      : {model_name_val}\n\n"
-        f"4. MAINTENANCE STATUS\n"
+        f"5. MAINTENANCE STATUS\n"
         f"   Status          : {maint_status_val}\n"
         f"   Event Type      : {maint_type_val}\n"
         f"   Description     : {maint_desc_val}\n"
         f"   Timestamp       : {maint_time_str}\n\n"
-        f"5. EXPLAINABILITY CONTEXT\n"
-        f"   Key Drivers     : Tool wear, rotational speed, torque, process thermal differential.\n\n"
-        f"6. SYSTEM STATUS\n"
-        f"   Backend         : Connected & Operational\n"
-        f"   Database        : Connected (MongoDB Atlas)\n"
-        f"   Inference Model : Loaded ({model_name_val}, Threshold {thresh_val})\n\n"
+        f"6. RECENT MAINTENANCE EVENTS (up to 5 records)\n"
+        f"   Event Time | Type | Status | Description\n"
+        f"{maintenance_history_text}\n\n"
+        f"7. EXPLAINABILITY CONTEXT\n"
+        f"   Local SHAP values: Not available. No saved local explanation is associated with the latest prediction.\n\n"
+        f"8. REPORT SCOPE\n"
+        f"   Includes records available at generation time; does not verify live infrastructure connectivity.\n\n"
         f"============================================================\n"
         f"Dashboard: {frontend_url}\n"
-        f"Notice: Telemetry data source is digital-twin machine simulation.\n"
+        f"Notice: Data origin is not asserted; values are shown as stored.\n"
     )
 
     return send_email_message(

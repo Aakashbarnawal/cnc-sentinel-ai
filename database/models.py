@@ -104,7 +104,7 @@ def get_next_sequence_val(db: Any, sequence_name: str) -> int:
         {"_id": sequence_name},
         {"$inc": {"seq": 1}},
         upsert=True,
-        return_document=True,
+        return_document=True
     )
     if isinstance(res, dict) and "seq" in res:
         return res["seq"]

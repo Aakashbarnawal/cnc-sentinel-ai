@@ -97,7 +97,11 @@ def predict_machine_failure(
         "type", "air_temperature_c", "process_temperature_c", "rotational_speed_rpm", "torque_nm", "tool_wear_min"
     ])
     threshold = float(metadata.get("selected_threshold", 0.33))
-    model_name = metadata.get("model_name", "XGBoost")
+    model_name = (
+        "BaselineFailureModel"
+        if isinstance(model, BaselineFailureModel)
+        else metadata.get("model_name", "XGBoost")
+    )
 
     input_dict = {
         "type": request_data.type,

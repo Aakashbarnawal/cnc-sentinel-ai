@@ -1,16 +1,8 @@
 import axios from 'axios';
-
-// Dynamic API Base URL resolution for LAN mobile device compatibility
-const getApiBaseUrl = () => {
-  if (import.meta.env.VITE_API_BASE_URL) {
-    return import.meta.env.VITE_API_BASE_URL;
-  }
-  const hostname = window.location.hostname || '127.0.0.1';
-  return `http://${hostname}:8000`;
-};
+import { resolveApiBaseUrl, setApiBaseUrl } from './apiConfig';
 
 const apiClient = axios.create({
-  baseURL: getApiBaseUrl(),
+  baseURL: resolveApiBaseUrl(import.meta.env.VITE_API_BASE_URL, import.meta.env.PROD, window),
   timeout: 10000,
   headers: {
     'Content-Type': 'application/json',
@@ -21,14 +13,17 @@ const apiClient = axios.create({
 apiClient.interceptors.response.use(
   (response) => response.data,
   (error) => {
-    const detail = error.response?.data?.detail || error.message || 'API Request Failed';
+    const rawDetail = error.response?.data?.detail;
+    const detail = Array.isArray(rawDetail)
+      ? rawDetail.map((item) => item.msg).filter(Boolean).join('; ')
+      : rawDetail || error.message || 'API Request Failed';
     return Promise.reject(new Error(detail));
   }
 );
 
 export const api = {
-  // Base URL helper
-  getBaseUrl: getApiBaseUrl,
+  getBaseUrl: () => apiClient.defaults.baseURL,
+  setBaseUrl: (url) => setApiBaseUrl(apiClient, url, import.meta.env.PROD),
 
   // System Health & Readiness
   getHealth: () => apiClient.get('/health'),
@@ -60,6 +55,7 @@ export const api = {
   // Notifications Integration API (Email & Telegram)
   getNotificationStatus: () => apiClient.get('/api/v1/notifications/status'),
   sendTestEmail: (data) => apiClient.post('/api/v1/notifications/test-email', data),
+  testSmtpConnection: () => apiClient.post('/api/v1/notifications/email/test-connection'),
   sendHealthReportEmail: (data) => apiClient.post('/api/v1/reports/email', data),
   getTelegramStatus: () => apiClient.get('/api/v1/telegram/status'),
   testTelegramMessage: () => apiClient.post('/api/v1/telegram/test'),

@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: cnc-sentinel-ai-backend
+    runtime: python
+    region: oregon
+    plan: free
+    rootDir: .
+    buildCommand: "pip install -r requirements.txt"
+    startCommand: "uvicorn backend.main:app --host 0.0.0.0 --port $PORT"
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.10.13
+      - key: APP_ENV
+        value: production
+      - key: MONGODB_ALLOW_MOCK
+        value: "false"
+      - key: MONGODB_URI
+        sync: false
+      - key: MONGODB_DATABASE
+        value: predictive_maintenance
+      - key: CORS_ORIGINS
+        sync: false
+      - key: EMAIL_ENABLED
+        value: "false"
+      - key: TELEGRAM_ENABLED
+        value: "false"

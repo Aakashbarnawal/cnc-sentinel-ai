@@ -7,12 +7,15 @@ from unittest.mock import patch, MagicMock
 from fastapi.testclient import TestClient
 
 from backend.main import app
+import backend.services.email_service as email_service
 from backend.services.email_service import (
     is_email_enabled,
     get_smtp_config,
     get_email_status,
     send_email_message,
+    send_test_email_notification,
     send_machine_email_alert,
+    check_smtp_connection,
     _last_email_sent,
     _last_email_severity,
 )
@@ -30,6 +33,7 @@ def mock_smtp_config(monkeypatch):
     monkeypatch.setenv("ALERT_RECIPIENT_EMAIL", "recipient@test.com")
     monkeypatch.setenv("SMTP_USE_TLS", "true")
     monkeypatch.setenv("EMAIL_COOLDOWN_SEC", "300")
+    monkeypatch.setattr(email_service, "_smtp_connection_test", None)
 
 
 def test_email_enabled_check(monkeypatch):
@@ -53,6 +57,8 @@ def test_get_email_status_hides_secrets(mock_smtp_config):
     assert status_info["smtp_host"] == "smtp.test.com"
     assert status_info["smtp_port"] == 587
     assert status_info["recipient_redacted"] == "r***t@test.com"
+    assert status_info["status_label"] == "Configured (Not Tested)"
+    assert status_info["connection_status"] == "not_tested"
     
     # Verify passwords and credentials are NEVER exposed
     status_json = str(status_info)
@@ -60,10 +66,46 @@ def test_get_email_status_hides_secrets(mock_smtp_config):
     assert "password" not in status_info
 
 
+def test_email_status_reports_missing_configuration(monkeypatch):
+    monkeypatch.setenv("EMAIL_ENABLED", "true")
+    monkeypatch.delenv("SMTP_USERNAME", raising=False)
+    monkeypatch.delenv("SMTP_PASSWORD", raising=False)
+    monkeypatch.delenv("SMTP_FROM_EMAIL", raising=False)
+    monkeypatch.setattr(email_service, "_smtp_connection_test", None)
+
+    status_info = get_email_status()
+
+    assert status_info["configured"] is False
+    assert status_info["connection_status"] == "not_configured"
+    assert status_info["status_label"] == "Not Configured"
+
+
+def test_email_status_rejects_invalid_smtp_port(mock_smtp_config, monkeypatch):
+    monkeypatch.setenv("SMTP_PORT", "invalid")
+    assert get_smtp_config()[1] == 0
+    assert get_email_status()["configured"] is False
+
+
+def test_smtp_connection_without_configuration_does_not_connect(monkeypatch):
+    monkeypatch.delenv("SMTP_USERNAME", raising=False)
+    monkeypatch.delenv("SMTP_PASSWORD", raising=False)
+    monkeypatch.delenv("SMTP_FROM_EMAIL", raising=False)
+    monkeypatch.setattr(email_service, "_smtp_connection_test", None)
+
+    with patch("smtplib.SMTP") as mock_smtp_cls:
+        success, message = check_smtp_connection()
+
+    assert success is False
+    assert "not configured" in message.lower()
+    assert get_email_status()["connection_status"] == "not_configured"
+    mock_smtp_cls.assert_not_called()
+
+
 def test_send_email_successful_mocked_delivery(mock_smtp_config):
     """Test successful email delivery using mocked smtplib transport."""
     with patch("smtplib.SMTP") as mock_smtp_cls:
         mock_instance = MagicMock()
+        mock_instance.send_message.return_value = {}
         mock_smtp_cls.return_value = mock_instance
 
         success, message = send_email_message(
@@ -74,10 +116,66 @@ def test_send_email_successful_mocked_delivery(mock_smtp_config):
         )
 
         assert success is True
-        assert "successfully delivered" in message.lower()
+        assert "smtp server accepted" in message.lower()
+        assert "inbox delivery is not confirmed" in message.lower()
         mock_instance.starttls.assert_called_once()
         mock_instance.login.assert_called_once_with("test_user@test.com", "test_secret_password")
         mock_instance.send_message.assert_called_once()
+        mock_instance.close.assert_called_once()
+
+
+def test_test_email_contains_no_fake_telemetry(mock_smtp_config):
+    with patch("backend.services.email_service.send_email_message", return_value=(True, "Accepted")) as mock_send:
+        success, message = send_test_email_notification("operator@example.com")
+
+    assert success is True
+    assert message == "Accepted"
+    kwargs = mock_send.call_args.kwargs
+    assert kwargs["recipient_override"] == "operator@example.com"
+    assert "Test Email" in kwargs["subject"]
+    assert "No machine telemetry" in kwargs["text_content"]
+    assert "72.5" not in kwargs["text_content"]
+
+
+def test_smtp_connection_test_success_is_not_an_email(mock_smtp_config):
+    with patch("smtplib.SMTP") as mock_smtp_cls:
+        mock_instance = MagicMock()
+        mock_smtp_cls.return_value = mock_instance
+
+        success, message = check_smtp_connection()
+
+    assert success is True
+    assert "no email was sent" in message.lower()
+    mock_instance.starttls.assert_called_once()
+    mock_instance.login.assert_called_once_with("test_user@test.com", "test_secret_password")
+    mock_instance.send_message.assert_not_called()
+    mock_instance.close.assert_called_once()
+    assert get_email_status()["status_label"] == "SMTP Connection Verified"
+
+
+def test_smtp_connection_test_authentication_failure(mock_smtp_config):
+    import smtplib
+    with patch("smtplib.SMTP") as mock_smtp_cls:
+        mock_instance = MagicMock()
+        mock_instance.login.side_effect = smtplib.SMTPAuthenticationError(535, b"Authentication failed")
+        mock_smtp_cls.return_value = mock_instance
+
+        success, message = check_smtp_connection()
+
+    assert success is False
+    assert "authentication failed" in message.lower()
+    assert get_email_status()["connection_status"] == "failed"
+    assert get_email_status()["status_label"] == "SMTP Connection Failed"
+    assert "test_secret_password" not in str(get_email_status())
+
+
+def test_smtp_connection_test_timeout(mock_smtp_config):
+    import socket
+    with patch("smtplib.SMTP", side_effect=socket.timeout("Timed out")):
+        success, message = check_smtp_connection()
+
+    assert success is False
+    assert "timed out" in message.lower()
 
 
 def test_send_email_auth_failure(mock_smtp_config):
@@ -111,7 +209,7 @@ def test_send_email_connection_timeout(mock_smtp_config):
         )
 
         assert success is False
-        assert "error" in message.lower()
+        assert "timed out" in message.lower()
 
 
 def test_email_alert_cooldown_deduplication(mock_smtp_config):
@@ -167,12 +265,34 @@ def test_notification_status_api_endpoint(mock_smtp_config):
 def test_test_email_api_endpoint(mock_smtp_config):
     """Test POST /api/v1/notifications/test-email user-triggered test email endpoint."""
     client = TestClient(app)
-    with patch("backend.services.email_service.send_email_message", return_value=(True, "Test email delivered")):
+    with patch("backend.services.email_service.send_email_message", return_value=(True, "SMTP accepted test email")):
         res = client.post("/api/v1/notifications/test-email", json={"recipient_email": "test_override@example.com"})
         assert res.status_code == 200
         data = res.json()
         assert data["success"] is True
-        assert "delivered" in data["message"].lower()
+        assert "accepted" in data["message"].lower()
+
+
+@pytest.mark.parametrize("payload", [
+    {"recipient_email": "not-an-email"},
+    {"recipient_email": "user@example..com"},
+    {},
+])
+def test_test_email_api_endpoint_validates_recipient(mock_smtp_config, payload):
+    client = TestClient(app)
+    response = client.post("/api/v1/notifications/test-email", json=payload)
+    assert response.status_code == 422
+
+
+def test_test_smtp_connection_api_endpoint(mock_smtp_config):
+    with patch("backend.services.email_service.smtplib.SMTP") as mock_smtp_cls:
+        mock_instance = MagicMock()
+        mock_smtp_cls.return_value = mock_instance
+        response = TestClient(app).post("/api/v1/notifications/email/test-connection")
+
+    assert response.status_code == 200
+    assert response.json()["success"] is True
+    mock_instance.send_message.assert_not_called()
 
 
 def test_send_email_disabled_behavior(monkeypatch):
@@ -253,6 +373,11 @@ def test_health_report_email_success(mock_smtp_config):
         assert "CNC Sentinel AI — Machine Health Report — SN-CNC-001" in call_args["subject"]
         assert "operator@factory.com" == call_args["recipient_override"]
         assert "CNC SENTINEL AI" in call_args["html_content"]
+        assert "Recent Telemetry History" in call_args["html_content"]
+        assert "Recent Maintenance Events" in call_args["html_content"]
+        assert "Spindle Lubrication" in call_args["html_content"]
+        assert "not available" in call_args["html_content"].lower()
+        assert call_args["force"] is True
 
 
 def test_health_report_missing_machine(mock_smtp_config):
@@ -284,6 +409,8 @@ def test_health_report_graceful_missing_telemetry_and_prediction(mock_smtp_confi
         call_args = mock_send.call_args[1]
         assert "Not available" in call_args["html_content"]
         assert "Not available" in call_args["text_content"]
+        assert "HEALTHY" not in call_args["html_content"]
+        assert "NORMAL OPERATION" not in call_args["html_content"]
 
 
 def test_health_report_api_endpoint(mock_smtp_config):
@@ -309,4 +436,3 @@ def test_health_report_api_endpoint_invalid_email(mock_smtp_config):
         "recipient_email": "not-an-email",
     })
     assert res.status_code == 422
-

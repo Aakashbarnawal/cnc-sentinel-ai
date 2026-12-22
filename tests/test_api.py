@@ -6,6 +6,8 @@ import pytest
 from fastapi.testclient import TestClient
 from database.connection import get_db
 from backend.main import app
+import backend.main as backend_main
+from pymongo.errors import ConnectionFailure
 
 
 @pytest.fixture
@@ -46,6 +48,96 @@ def test_readiness_endpoint(test_client):
     assert data["model_loaded"] is True
     assert data["model_name"] == "XGBoost"
     assert data["threshold"] == 0.33
+
+
+def test_health_returns_503_without_database(test_client):
+    class DisconnectedDatabase:
+        def command(self, _command):
+            raise ConnectionFailure("private database detail")
+
+    def override_disconnected_db():
+        yield DisconnectedDatabase()
+
+    app.dependency_overrides[get_db] = override_disconnected_db
+    response = test_client.get("/health")
+    assert response.status_code == 503
+    assert response.json()["status"] == "degraded"
+    assert response.json()["database"] == "disconnected"
+    assert "private database detail" not in response.text
+
+
+def test_readiness_returns_503_without_database(test_client):
+    class DisconnectedDatabase:
+        def command(self, _command):
+            raise ConnectionFailure("private database detail")
+
+    def override_disconnected_db():
+        yield DisconnectedDatabase()
+
+    app.dependency_overrides[get_db] = override_disconnected_db
+    response = test_client.get("/ready")
+    assert response.status_code == 503
+    assert response.json()["status"] == "not_ready"
+    assert response.json()["database"] == "disconnected"
+    assert "private database detail" not in response.text
+
+
+def test_readiness_returns_503_without_production_model(test_client, monkeypatch):
+    monkeypatch.setattr(
+        backend_main,
+        "load_production_model",
+        lambda: (_ for _ in ()).throw(RuntimeError("private model detail")),
+    )
+    response = test_client.get("/ready")
+    assert response.status_code == 503
+    assert response.json()["status"] == "not_ready"
+    assert response.json()["model_loaded"] is False
+    assert "private model detail" not in response.text
+
+
+def test_production_lifespan_fails_closed_on_database_initialization(
+    monkeypatch,
+):
+    import asyncio
+
+    class ConnectedDatabase:
+        def command(self, _command):
+            return {"ok": 1}
+
+    monkeypatch.setattr(backend_main, "is_production_mode", lambda: True)
+    monkeypatch.setattr(backend_main, "get_mongo_db", lambda: ConnectedDatabase())
+    monkeypatch.setattr(
+        backend_main,
+        "init_db",
+        lambda: (_ for _ in ()).throw(RuntimeError("private database detail")),
+    )
+
+    async def start_application():
+        async with backend_main.lifespan(app):
+            pass
+
+    with pytest.raises(RuntimeError, match="Required production database"):
+        asyncio.run(start_application())
+
+
+def test_production_lifespan_fails_closed_on_model_initialization(monkeypatch):
+    import asyncio
+
+    class ConnectedDatabase:
+        def command(self, _command):
+            return {"ok": 1}
+
+    monkeypatch.setattr(backend_main, "is_production_mode", lambda: True)
+    monkeypatch.setattr(backend_main, "load_production_model", lambda: (None, {}))
+    monkeypatch.setattr(backend_main, "get_mongo_db", lambda: ConnectedDatabase())
+    monkeypatch.setattr(backend_main, "init_db", lambda: None)
+
+    async def start_application():
+        async with backend_main.lifespan(app):
+            pass
+
+    with pytest.raises(RuntimeError, match="Required production model"):
+        asyncio.run(start_application())
 
 
 def test_openapi_docs(test_client):

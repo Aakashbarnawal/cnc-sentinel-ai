@@ -3,7 +3,8 @@ import { Settings, Save, Server, Sliders, Mail, Send, AlertTriangle, CheckCircle
 import api from '../services/api';
 
 export const SettingsPanel = () => {
-  const [baseUrl, setBaseUrl] = useState(import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000');
+  const [baseUrl, setBaseUrl] = useState(api.getBaseUrl());
+  const [apiUrlError, setApiUrlError] = useState('');
   const [pollInterval, setPollInterval] = useState('10');
   const [tempWarn, setTempWarn] = useState('85');
   const [vibWarn, setVibWarn] = useState('6.5');
@@ -14,6 +15,8 @@ export const SettingsPanel = () => {
   const [testRecipient, setTestRecipient] = useState('');
   const [testLoading, setTestLoading] = useState(false);
   const [testResult, setTestResult] = useState(null);
+  const [connectionLoading, setConnectionLoading] = useState(false);
+  const [connectionResult, setConnectionResult] = useState(null);
 
   // Machine Health Report States
   const [machinesList, setMachinesList] = useState([]);
@@ -26,9 +29,6 @@ export const SettingsPanel = () => {
     try {
       const res = await api.getNotificationStatus();
       setNotificationStatus(res);
-      if (res?.email?.recipient_redacted && !testRecipient) {
-        setTestRecipient(res.email.recipient_redacted);
-      }
     } catch (err) {
       console.warn('Could not fetch notification status:', err);
     }
@@ -55,19 +55,29 @@ export const SettingsPanel = () => {
 
   const handleSave = (e) => {
     e.preventDefault();
+    try {
+      const validatedUrl = api.setBaseUrl(baseUrl);
+      setBaseUrl(validatedUrl);
+      setApiUrlError('');
+    } catch (error) {
+      setApiUrlError(error.message);
+      setSaved(false);
+      return;
+    }
     setSaved(true);
     setTimeout(() => setSaved(false), 3000);
   };
 
   const handleSendTestEmail = async (e) => {
     e.preventDefault();
+    if (!testRecipient.trim()) return;
     setTestLoading(true);
     setTestResult(null);
 
     try {
-      const payload = testRecipient && !testRecipient.includes('*') ? { recipient_email: testRecipient } : {};
+      const payload = { recipient_email: testRecipient.trim() };
       const res = await api.sendTestEmail(payload);
-      setTestResult({ success: true, message: res.message || 'Test email alert delivered successfully!' });
+      setTestResult({ success: true, message: res.message || 'The SMTP server accepted the test email.' });
     } catch (err) {
       setTestResult({ success: false, message: err.message || 'Unable to send test email. Check SMTP configuration.' });
     } finally {
@@ -75,17 +85,32 @@ export const SettingsPanel = () => {
     }
   };
 
+  const handleTestSmtpConnection = async () => {
+    setConnectionLoading(true);
+    setConnectionResult(null);
+    try {
+      const res = await api.testSmtpConnection();
+      setConnectionResult({ success: res.success, message: res.message });
+      await fetchNotificationStatus();
+    } catch (err) {
+      setConnectionResult({ success: false, message: err.message || 'Unable to test the SMTP connection.' });
+    } finally {
+      setConnectionLoading(false);
+    }
+  };
+
   const handleSendHealthReport = async (e) => {
     e.preventDefault();
+    if (!reportMachineId || !reportRecipient.trim()) return;
     setReportLoading(true);
     setReportResult(null);
 
     try {
       const res = await api.sendHealthReportEmail({
         machine_id: reportMachineId,
-        recipient_email: reportRecipient,
+        recipient_email: reportRecipient.trim(),
       });
-      setReportResult({ success: true, message: res.message || 'Health report sent successfully.' });
+      setReportResult({ success: true, message: res.message || 'The SMTP server accepted the health report.' });
     } catch (err) {
       setReportResult({ success: false, message: err.message || 'Unable to send health report. Check SMTP configuration.' });
     } finally {
@@ -96,6 +121,15 @@ export const SettingsPanel = () => {
   const emailInfo = notificationStatus?.email || {};
   const isEmailConfigured = emailInfo.configured;
   const isEmailEnabled = emailInfo.enabled;
+  const emailStatusClass = !isEmailConfigured
+    ? 'badge-danger'
+    : !isEmailEnabled
+      ? 'badge-warning'
+      : emailInfo.connection_status === 'connected'
+        ? 'badge-normal'
+        : emailInfo.connection_status === 'failed'
+          ? 'badge-danger'
+          : 'badge-warning';
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
@@ -126,9 +160,21 @@ export const SettingsPanel = () => {
                   className="form-input"
                   style={{ width: '100%', fontFamily: 'var(--font-mono)' }}
                   value={baseUrl}
-                  onChange={(e) => setBaseUrl(e.target.value)}
+                  onChange={(e) => {
+                    setBaseUrl(e.target.value);
+                    setApiUrlError('');
+                  }}
                   required
+                  aria-invalid={Boolean(apiUrlError)}
+                  aria-describedby={apiUrlError ? 'api-url-error' : 'api-url-help'}
                 />
+                <div
+                  id={apiUrlError ? 'api-url-error' : 'api-url-help'}
+                  role={apiUrlError ? 'alert' : undefined}
+                  style={{ marginTop: '0.4rem', fontSize: '0.75rem', color: apiUrlError ? 'var(--status-danger)' : 'var(--text-muted)' }}
+                >
+                  {apiUrlError || 'Changing this URL updates API requests for this session.'}
+                </div>
               </div>
 
               <div>
@@ -207,17 +253,23 @@ export const SettingsPanel = () => {
             <span>SMTP Email Alert &amp; Report Management</span>
           </div>
 
-          <button className="btn-refresh" onClick={fetchNotificationStatus}>
-            <RefreshCw size={14} />
-            <span>Check Status</span>
-          </button>
+          <div style={{ display: 'flex', gap: '0.5rem' }}>
+            <button className="btn-refresh" type="button" onClick={fetchNotificationStatus}>
+              <RefreshCw size={14} />
+              <span>Refresh Status</span>
+            </button>
+            <button className="btn-refresh" type="button" onClick={handleTestSmtpConnection} disabled={connectionLoading}>
+              <ShieldCheck size={14} />
+              <span>{connectionLoading ? 'Testing SMTP...' : 'Test Connection'}</span>
+            </button>
+          </div>
         </div>
 
         {/* Status banner when SMTP is not configured */}
         {!isEmailConfigured && (
           <div style={{ padding: '0.75rem 1rem', backgroundColor: 'rgba(239, 68, 68, 0.1)', border: '1px solid rgba(239, 68, 68, 0.3)', borderRadius: 'var(--radius-md)', fontSize: '0.85rem', color: 'var(--status-danger)', marginBottom: '1.25rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
             <AlertTriangle size={18} />
-            <span>Email notifications unavailable — SMTP not configured in backend environment.</span>
+            <span>SMTP is not configured. Set SMTP_USERNAME, SMTP_PASSWORD, and SMTP_FROM_EMAIL in the backend environment.</span>
           </div>
         )}
 
@@ -232,7 +284,7 @@ export const SettingsPanel = () => {
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem', fontSize: '0.82rem' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', paddingBottom: '0.4rem', borderBottom: '1px solid var(--border-color)' }}>
                 <span style={{ color: 'var(--text-secondary)' }}>Integration State:</span>
-                <span className={`badge ${isEmailConfigured && isEmailEnabled ? 'badge-normal' : isEmailConfigured ? 'badge-warning' : 'badge-danger'}`}>
+                <span className={`badge ${emailStatusClass}`}>
                   {emailInfo.status_label || 'Not Configured'}
                 </span>
               </div>
@@ -260,8 +312,14 @@ export const SettingsPanel = () => {
             </div>
 
             <div style={{ marginTop: '1rem', padding: '0.65rem', backgroundColor: '#0f172a', borderRadius: 'var(--radius-md)', fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-              SMTP credentials are configured securely in backend <code>.env</code> file (e.g. <code>SMTP_USERNAME</code>, <code>SMTP_PASSWORD</code>). Secrets are never exposed in browser.
+              Configure SMTP in the backend <code>.env</code> with <code>SMTP_USERNAME</code>, <code>SMTP_PASSWORD</code>, and <code>SMTP_FROM_EMAIL</code>. Use a Gmail app password when required. Secrets are never exposed in the browser.
             </div>
+
+            {(connectionResult || emailInfo.connection_message) && (
+              <div style={{ marginTop: '0.65rem', fontSize: '0.78rem', color: connectionResult?.success ? 'var(--status-normal)' : 'var(--text-muted)' }}>
+                {connectionResult?.message || emailInfo.connection_message}
+              </div>
+            )}
           </div>
 
           {/* Interactive Test Email Delivery */}
@@ -310,7 +368,7 @@ export const SettingsPanel = () => {
                 type="submit"
                 className="btn-primary"
                 style={{ width: '100%', justifyContent: 'center' }}
-                disabled={testLoading}
+                disabled={testLoading || !testRecipient.trim()}
               >
                 <Send size={16} />
                 <span>{testLoading ? 'Sending Test Email...' : 'Send Test Email Notification'}</span>
@@ -386,7 +444,7 @@ export const SettingsPanel = () => {
                 type="submit"
                 className="btn-primary"
                 style={{ width: '100%', justifyContent: 'center' }}
-                disabled={reportLoading}
+                disabled={reportLoading || !reportMachineId || !reportRecipient.trim()}
               >
                 <FileText size={16} />
                 <span>{reportLoading ? 'Compiling & Sending...' : 'Send Health Report'}</span>

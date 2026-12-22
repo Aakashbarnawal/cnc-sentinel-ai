@@ -1,6 +1,7 @@
 """Pydantic v2 Request and Response Validation Schemas for FastAPI Backend."""
 
 import math
+import re
 from datetime import datetime
 from typing import Dict, Any, List, Optional
 from pydantic import BaseModel, Field, field_validator, ConfigDict
@@ -279,7 +280,20 @@ class ReportEmailRequest(BaseModel):
     @classmethod
     def validate_email(cls, v: str) -> str:
         clean = v.strip()
-        if "@" not in clean or "." not in clean:
+        if not re.fullmatch(r"[^@\s]+@[^@\s.]+(?:\.[^@\s.]+)+", clean):
+            raise ValueError("Valid email address required.")
+        return clean
+
+
+class TestEmailRequest(BaseModel):
+    """Schema for a user-requested SMTP test email."""
+    recipient_email: str = Field(..., min_length=5, max_length=120)
+
+    @field_validator("recipient_email")
+    @classmethod
+    def validate_email(cls, value: str) -> str:
+        clean = value.strip()
+        if not re.fullmatch(r"[^@\s]+@[^@\s.]+(?:\.[^@\s.]+)+", clean):
             raise ValueError("Valid email address required.")
         return clean
 
@@ -291,4 +305,3 @@ class ReportEmailResponse(BaseModel):
     machine_id: str
     recipient_email: str
     timestamp: datetime
-
