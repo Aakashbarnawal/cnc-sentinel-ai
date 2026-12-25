@@ -8,11 +8,17 @@ CNC Sentinel AI is an end-to-end, real-time predictive maintenance and machine h
 
 ## 🚀 Live Demo
 
-**Live Application:** Live deployment: TBD  
-**API:** Live deployment: TBD  
-**API Docs:** Live deployment: TBD  
+**Live Application:** https://cnc-sentinel-ai.vercel.app/
 
-*(URLs will be updated once public cloud deployment is complete.)*
+**Backend API:** https://cnc-sentinel-ai-backend.onrender.com
+
+**API Documentation:** https://cnc-sentinel-ai-backend.onrender.com/docs
+
+**Health Check:** https://cnc-sentinel-ai-backend.onrender.com/health
+
+**Readiness Check:** https://cnc-sentinel-ai-backend.onrender.com/ready
+
+
 
 ---
 
